@@ -11,5 +11,5 @@ size_buckets = [
 ]
 
 [[directory]]
-path = '/home/anon/data/images/grayscale'
+path = '/home/gchen/CineScale/Training'
 num_repeats = 10

@@ -1,12 +1,8 @@
-# This configuration should allow you to train Wan 14b t2v on 512x512x81 sized videos (or varying aspect ratios of the same size), with 24GB VRAM.
-
-# change this
-output_dir = '/data/diffusion_pipe_training_runs/tmp'
-# and this
-dataset = '/home/anon/code/diffusion-pipe-configs/datasets/wan/video.toml'
+output_dir = '/home/gchen/CineScale/runs/ffn_lora_1080p_5f'
+dataset = '/home/gchen/CineScale/diffusion-pipe/examples/dataset.toml'
 
 # training settings
-epochs = 1000
+epochs = 1
 micro_batch_size_per_gpu = 1
 pipeline_stages = 1
 gradient_accumulation_steps = 1
@@ -32,15 +28,24 @@ blocks_to_swap = 32
 
 [model]
 type = 'wan'
-ckpt_path = '/data2/imagegen_models/Wan2.1-T2V-14B'
+ckpt_path = '/home/gchen/Wan2.2-T2V-A14B'
 dtype = 'bfloat16'
 transformer_dtype = 'float8'
 timestep_sample_method = 'logit_normal'
+
+# For example, [0.25, 0.75] means input resolution is randomly 25% to 75% of target.
+degraded_input_scale_range = [0.25, 0.75]
+
+
+# Or randomly sample timestep indices from an inclusive range.
+timestep_index_range = [1, 5]
+num_train_timesteps = 40
 
 [adapter]
 type = 'lora'
 rank = 32
 dtype = 'bfloat16'
+target_module_patterns = ['.ffn.']
 
 [optimizer]
 type = 'AdamW8bitKahan'

@@ -56,6 +56,58 @@ def vae_encode(tensor, vae):
     return vae.model.encode(tensor, vae.scale)
 
 
+def resize_video_tensor(tensor, degraded_height, degraded_width):
+    bs, channels, frames, height, width = tensor.shape
+    tensor_2d = tensor.permute(0, 2, 1, 3, 4).reshape(bs * frames, channels, height, width)
+    tensor_2d = F.interpolate(tensor_2d, size=(degraded_height, degraded_width), mode='bicubic', align_corners=False)
+    tensor_2d = F.interpolate(tensor_2d, size=(height, width), mode='bicubic', align_corners=False)
+    tensor_2d = tensor_2d.clamp(-1, 1)
+    return tensor_2d.reshape(bs, frames, channels, height, width).permute(0, 2, 1, 3, 4)
+
+
+def degrade_video_tensor(tensor, downsample_factor):
+    if downsample_factor <= 1:
+        raise ValueError(f'degraded_input_downsample_factor must be > 1, got {downsample_factor}')
+
+    _, _, _, height, width = tensor.shape
+    degraded_height = max(1, round(height / downsample_factor))
+    degraded_width = max(1, round(width / downsample_factor))
+    return resize_video_tensor(tensor, degraded_height, degraded_width)
+
+
+def degrade_video_tensor_to_height(tensor, degraded_height):
+    _, _, _, height, width = tensor.shape
+    if degraded_height <= 0:
+        raise ValueError(f'degraded_input_heights entries must be > 0, got {degraded_height}')
+    if degraded_height >= height:
+        raise ValueError(
+            f'degraded_input_heights entries must be smaller than the target height. '
+            f'Got degraded height {degraded_height} for target height {height}.'
+        )
+
+    degraded_width = max(1, round(width * degraded_height / height))
+    return resize_video_tensor(tensor, degraded_height, degraded_width)
+
+
+def sample_uniform_range(range_config, name):
+    if len(range_config) != 2:
+        raise ValueError(f'{name} must have exactly two values, got {range_config}')
+    low, high = range_config
+    if low > high:
+        raise ValueError(f'{name} lower bound must be <= upper bound, got {range_config}')
+    return low + (high - low) * torch.rand(()).item()
+
+
+def degrade_video_tensor_by_scale(tensor, scale):
+    if scale <= 0 or scale >= 1:
+        raise ValueError(f'degraded_input_scale_range values must be in (0, 1), got {scale}')
+
+    _, _, _, height, width = tensor.shape
+    degraded_height = max(1, round(height * scale))
+    degraded_width = max(1, round(width * scale))
+    return resize_video_tensor(tensor, degraded_height, degraded_width)
+
+
 # Wrapper to hold both VAE and CLIP, so we can move both to/from GPU together.
 class VaeAndClip(nn.Module):
     def __init__(self, vae, clip):
@@ -286,6 +338,52 @@ class WanPipeline(BasePipeline):
             latents = vae_encode(tensor, self.vae)
             ret = {'latents': latents}
 
+            degraded_input_downsample_factor = self.model_config.get('degraded_input_downsample_factor', None)
+            degraded_input_downsample_factor_range = self.model_config.get('degraded_input_downsample_factor_range', None)
+            degraded_input_heights = self.model_config.get('degraded_input_heights', None)
+            degraded_input_scale_range = self.model_config.get('degraded_input_scale_range', None)
+            degradation_modes = [
+                degraded_input_downsample_factor is not None,
+                degraded_input_downsample_factor_range is not None,
+                degraded_input_heights is not None,
+                degraded_input_scale_range is not None,
+            ]
+            if sum(degradation_modes) > 1:
+                raise ValueError(
+                    'Use only one of degraded_input_downsample_factor, degraded_input_downsample_factor_range, '
+                    'degraded_input_heights, or degraded_input_scale_range'
+                )
+            if degraded_input_downsample_factor_range is not None:
+                if degraded_input_downsample_factor_range[0] <= 1:
+                    raise ValueError(
+                        'degraded_input_downsample_factor_range lower bound must be > 1 '
+                        f'for a strictly lower-resolution input, got {degraded_input_downsample_factor_range}'
+                    )
+                downsample_factor = sample_uniform_range(
+                    degraded_input_downsample_factor_range,
+                    'degraded_input_downsample_factor_range',
+                )
+                degraded_tensor = degrade_video_tensor(tensor, downsample_factor)
+                ret['input_latents'] = vae_encode(degraded_tensor, self.vae)
+            elif degraded_input_scale_range is not None:
+                if degraded_input_scale_range[1] >= 1:
+                    raise ValueError(
+                        'degraded_input_scale_range upper bound must be < 1 '
+                        f'for a strictly lower-resolution input, got {degraded_input_scale_range}'
+                    )
+                scale = sample_uniform_range(degraded_input_scale_range, 'degraded_input_scale_range')
+                degraded_tensor = degrade_video_tensor_by_scale(tensor, scale)
+                ret['input_latents'] = vae_encode(degraded_tensor, self.vae)
+            elif degraded_input_heights is not None:
+                if not degraded_input_heights:
+                    raise ValueError('degraded_input_heights must not be empty')
+                degraded_height = degraded_input_heights[torch.randint(len(degraded_input_heights), ()).item()]
+                degraded_tensor = degrade_video_tensor_to_height(tensor, degraded_height)
+                ret['input_latents'] = vae_encode(degraded_tensor, self.vae)
+            elif degraded_input_downsample_factor is not None:
+                degraded_tensor = degrade_video_tensor(tensor, degraded_input_downsample_factor)
+                ret['input_latents'] = vae_encode(degraded_tensor, self.vae)
+
             if is_i2v:
                 assert tensor.ndim == 5, f'i2v/flf2v must train on videos, got tensor with shape {tensor.shape}'
                 assert tensor.shape[2] > 1, 'i2v/flf2v must train on videos, but got an image'
@@ -329,7 +427,8 @@ class WanPipeline(BasePipeline):
         return fn
 
     def prepare_inputs(self, inputs, timestep_quantile=None):
-        latents = inputs['latents'].float()
+        clean_latents = inputs['latents'].float()
+        latents = inputs.get('input_latents', inputs['latents']).float()
         mask = inputs['mask']
         y = inputs['y'] if self.model_type in ('i2v', 'flf2v', 'i2v_v2') else None
         # No CLIP for i2v_v2 (Wan2.2)
@@ -340,6 +439,9 @@ class WanPipeline(BasePipeline):
             seq_lens_or_text_mask = inputs['seq_lens']
         else:
             text_embeddings_or_ids, seq_lens_or_text_mask = self.text_encoder.tokenizer(inputs['caption'], return_mask=True, add_special_tokens=True)
+
+        if latents.shape != clean_latents.shape:
+            raise ValueError(f'input_latents shape {latents.shape} must match clean latents shape {clean_latents.shape}')
 
         bs, channels, num_frames, h, w = latents.shape
 
@@ -356,14 +458,51 @@ class WanPipeline(BasePipeline):
             mu = get_lin_function(y1=0.5, y2=1.15)((h // 2) * (w // 2))
             t = time_shift(mu, 1.0, t)
 
-        t = slice_t_distribution(t, min_t=self.model_config.get('min_t', 0.0), max_t=self.model_config.get('max_t', 1.0))
-        t = sample_t(t, bs, quantile=timestep_quantile).to(latents.device)
+        fixed_t = self.model_config.get('fixed_t', None)
+        fixed_timestep_index = self.model_config.get('fixed_timestep_index', None)
+        timestep_index_range = self.model_config.get('timestep_index_range', None)
+        timestep_modes = [
+            fixed_t is not None,
+            fixed_timestep_index is not None,
+            timestep_index_range is not None,
+        ]
+        if sum(timestep_modes) > 1:
+            raise ValueError('Use only one of fixed_t, fixed_timestep_index, or timestep_index_range')
+        num_train_timesteps = self.model_config.get('num_train_timesteps', 40)
+        if fixed_timestep_index is not None:
+            if fixed_timestep_index < 0 or fixed_timestep_index >= num_train_timesteps:
+                raise ValueError(
+                    f'fixed_timestep_index must be in [0, {num_train_timesteps}), got {fixed_timestep_index}'
+                )
+            fixed_t = fixed_timestep_index / num_train_timesteps
+        elif timestep_index_range is not None:
+            if len(timestep_index_range) != 2:
+                raise ValueError(f'timestep_index_range must have exactly two values, got {timestep_index_range}')
+            min_index, max_index = timestep_index_range
+            if min_index < 0 or max_index >= num_train_timesteps or min_index > max_index:
+                raise ValueError(
+                    f'timestep_index_range must be within [0, {num_train_timesteps}) and ordered, '
+                    f'got {timestep_index_range}'
+                )
+            timestep_index = torch.randint(min_index, max_index + 1, (bs,), device=latents.device)
+            fixed_t = timestep_index.to(torch.float32) / num_train_timesteps
+
+        if fixed_t is not None:
+            if torch.is_tensor(fixed_t):
+                t = fixed_t.to(latents.device)
+            else:
+                if fixed_t < 0 or fixed_t > 1:
+                    raise ValueError(f'fixed_t must be in [0, 1], got {fixed_t}')
+                t = torch.full((bs,), fixed_t, device=latents.device)
+        else:
+            t = slice_t_distribution(t, min_t=self.model_config.get('min_t', 0.0), max_t=self.model_config.get('max_t', 1.0))
+            t = sample_t(t, bs, quantile=timestep_quantile).to(latents.device)
 
         x_1 = latents
         x_0 = torch.randn_like(x_1)
         t_expanded = t.view(-1, 1, 1, 1, 1)
         x_t = (1 - t_expanded) * x_1 + t_expanded * x_0
-        target = x_0 - x_1
+        target = x_0 - clean_latents
 
         # timestep input to model needs to be in range [0, 1000]
         t = t * 1000

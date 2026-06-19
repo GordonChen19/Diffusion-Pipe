@@ -207,14 +207,33 @@ class CommonPipeline:
         return fn
 
     def configure_adapter(self, target_model, adapter_config):
+        include_patterns = adapter_config.get('target_module_patterns', None)
+        exclude_patterns = adapter_config.get('exclude_module_patterns', None)
+
+        def module_matches_patterns(module_name, patterns):
+            return patterns is None or any(pattern in module_name for pattern in patterns)
+
         target_linear_modules = set()
         for name, module in target_model.named_modules():
             if module.__class__.__name__ not in self.adapter_target_modules:
                 continue
             for full_submodule_name, submodule in module.named_modules(prefix=name):
-                if isinstance(submodule, nn.Linear):
-                    target_linear_modules.add(full_submodule_name)
+                if not isinstance(submodule, nn.Linear):
+                    continue
+                if not module_matches_patterns(full_submodule_name, include_patterns):
+                    continue
+                if exclude_patterns is not None and module_matches_patterns(full_submodule_name, exclude_patterns):
+                    continue
+                target_linear_modules.add(full_submodule_name)
         target_linear_modules = list(target_linear_modules)
+        if len(target_linear_modules) == 0:
+            raise ValueError(
+                'No LoRA target modules matched. Check adapter target_module_patterns/exclude_module_patterns.'
+            )
+        if is_main_process():
+            print('LoRA target modules:')
+            for module_name in sorted(target_linear_modules):
+                print(f'  {module_name}')
 
         adapter_type = adapter_config['type']
         if adapter_type == 'lora':
